@@ -31,19 +31,28 @@ internal static class Setup
     public static SetupResult Install(string path, bool factoryLive, bool copySaves, string existingGame,
         Action<string> report, CancellationToken cancellation)
     {
-        if (String.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path))
+        if (String.IsNullOrWhiteSpace(path) || !System.Text.RegularExpressions.Regex.IsMatch(path.Trim(), @"^[a-zA-Z]:[\\/]"))
             throw new IOException("Choose a full Windows folder path, such as D:\\SFPlus-517554.");
 
-        string root = Path.GetFullPath(path.Trim()).TrimEnd(Path.DirectorySeparatorChar);
-        if (String.Equals(root, Path.GetPathRoot(root).TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
+        string full = Path.GetFullPath(path.Trim());
+        string root = full.TrimEnd(Path.DirectorySeparatorChar);
+        if (root.Length < Path.GetPathRoot(full).Length)
             throw new IOException("Choose a dedicated folder within a drive.");
+
+        cancellation.ThrowIfCancellationRequested();
+        string original = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                       "FactoryGame", "Saved", "SaveGames");
+        if ((root + "\\").StartsWith(original + "\\", StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Choose an install folder outside Satisfactory's save folder.");
+        if (factoryLive) ModPack.VerifyFactoryLive(BundledArchive(), cancellation);
 
         EnsurePlainDirectory(root);
         string owner = Path.Combine(root, SetupMarker);
         if (!File.Exists(owner))
         {
+            ModPack.CheckInstallPath(root);
             if (Directory.GetFileSystemEntries(root).Length != 0)
-                throw new IOException("Choose an empty folder or a folder made by SFPlus Setup.");
+                throw new IOException("Choose an empty folder or the SF+ setup folder containing Game and UserData. To use an existing Steam download, select it with 'Use a game copy you already downloaded'.");
 
             using (var marker = new FileStream(owner, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             using (var writer = new StreamWriter(marker, new UTF8Encoding(false)))
@@ -53,7 +62,7 @@ internal static class Setup
 
         string lockPath = Path.Combine(root, ".sfplus-setup.lock");
         EnsurePlainFileIfPresent(lockPath);
-        using (var installLock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None))
+        using (var installLock = LockInstallation(lockPath))
         {
             cancellation.ThrowIfCancellationRequested();
             string game = Path.Combine(root, "Game");
@@ -67,7 +76,7 @@ internal static class Setup
                 if (!SteamDepot.IsPinnedBuild(game))
                     throw new IOException("The existing game files do not match CL 517554. Choose a new setup folder.");
                 RequireGameClosed(game);
-                ConfigureFactoryLive(root, game, factoryLive ? BundledArchive() : null, report, cancellation);
+                EnsureModPack(root, game, factoryLive ? BundledArchive() : null, report, cancellation);
             }
 
             cancellation.ThrowIfCancellationRequested();
@@ -76,8 +85,6 @@ internal static class Setup
             if (copySaves)
             {
                 report("Copying local saves into the SF+ save folder...");
-                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                string original = Path.Combine(local, "FactoryGame", "Saved", "SaveGames");
                 if (Directory.Exists(original))
                     CopySaveFiles(original, Path.Combine(user, "Saved", "SaveGames"), cancellation);
             }
@@ -87,6 +94,16 @@ internal static class Setup
             string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
             string shortcut = CreateShortcut(desktop, game, user, factoryLive);
             return new SetupResult(game, user, shortcut);
+        }
+    }
+
+    private static FileStream LockInstallation(string path)
+    {
+        try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None); }
+        catch (IOException ex)
+        {
+            if ((ex.HResult & 0xffff) != 32) throw;
+            throw new IOException("Another setup is using this folder. Close the other copy before retrying.", ex);
         }
     }
 
@@ -106,7 +123,16 @@ internal static class Setup
             SteamDepot.AcquireCompletedDepot(existingGame, stage, work, report, cancellation);
         cancellation.ThrowIfCancellationRequested();
 
-        string modsParent = Path.Combine(stage, "FactoryGame");
+        EnsureModPack(root, stage, archive, report, cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        CommitGame(stage, game);
+    }
+
+    private static void EnsureModPack(string root, string game, string archive, Action<string> report, CancellationToken cancellation)
+    {
+        string work = Path.Combine(root, ".setup");
+        EnsurePlainDirectory(work);
+        string modsParent = Path.Combine(game, "FactoryGame");
         EnsurePlainDirectory(modsParent);
         string mods = Path.Combine(modsParent, "Mods");
         if (Directory.Exists(mods))
@@ -117,9 +143,8 @@ internal static class Setup
             else
             {
                 RequireMarker(Path.Combine(mods, ModMarker));
-                // The previous run validated and committed this mod pack inside the staging tree.
-                ConfigureFactoryLive(root, stage, archive, report, cancellation);
-                CommitGame(stage, game);
+                ModPack.Repair(mods, work, report, cancellation);
+                ConfigureFactoryLive(root, game, archive, report, cancellation);
                 return;
             }
         }
@@ -141,8 +166,6 @@ internal static class Setup
                 Directory.Delete(modStage, true);
             }
         }
-
-        CommitGame(stage, game);
     }
 
     private static string BundledArchive()
@@ -262,7 +285,7 @@ internal static class Setup
         Directory.Move(stage, game);
     }
 
-    private static void CopySaveFiles(string from, string to, CancellationToken cancellation)
+    internal static void CopySaveFiles(string from, string to, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
         if ((new DirectoryInfo(from).Attributes & FileAttributes.ReparsePoint) != 0)
@@ -275,8 +298,18 @@ internal static class Setup
             {
                 string target = Path.Combine(to, Path.GetFileName(source));
                 EnsurePlainFileIfPresent(target);
-                if (!File.Exists(target))
-                    File.Copy(source, target);
+                if (File.Exists(target)) continue;
+                string temp = Path.Combine(to, Guid.NewGuid().ToString("N") + ".partial");
+                try
+                {
+                    File.Copy(source, temp);
+                    cancellation.ThrowIfCancellationRequested();
+                    File.Move(temp, target);
+                }
+                finally
+                {
+                    if (File.Exists(temp)) File.Delete(temp);
+                }
             }
         }
         foreach (var child in Directory.GetDirectories(from))
@@ -343,19 +376,30 @@ internal static class Setup
             throw new IOException("This folder is outside the SFPlus Setup installation or contains an unfinished manual copy.");
     }
 
-    private static void EnsurePlainDirectory(string path)
+    internal static void CheckDirectoryChain(string path)
     {
+        for (DirectoryInfo dir = new DirectoryInfo(path); dir != null; dir = dir.Parent)
+        {
+            if (dir.Exists && (dir.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("Setup cannot install through a junction or symbolic link: " + dir.FullName);
+        }
+    }
+
+    internal static void EnsurePlainDirectory(string path)
+    {
+        CheckDirectoryChain(path);
         Directory.CreateDirectory(path);
         RequirePlainDirectory(path);
     }
 
-    private static void RequirePlainDirectory(string path)
+    internal static void RequirePlainDirectory(string path)
     {
-        if ((new DirectoryInfo(path).Attributes & FileAttributes.ReparsePoint) != 0)
+        var directory = new DirectoryInfo(path);
+        if (!directory.Exists || (directory.Attributes & FileAttributes.ReparsePoint) != 0)
             throw new IOException("Choose an ordinary local folder instead of a junction or symbolic link.");
     }
 
-    private static void EnsurePlainFileIfPresent(string path)
+    internal static void EnsurePlainFileIfPresent(string path)
     {
         if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
             throw new IOException("A setup file points to another location. Choose a dedicated local folder.");

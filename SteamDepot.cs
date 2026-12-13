@@ -15,6 +15,8 @@ internal static class SteamDepot
     public const string ConsoleCommand = "download_depot 526870 526871 1619268426364904509";
     public const string ConsoleInstructions =
         "Paste the command into Steam's Console and press Enter. Setup continues when the depot download completes.";
+    private const string WaitingInstructions =
+        "Waiting for Steam. If it already says 'Depot download complete', click Cancel, then 'Use a game copy you already downloaded' and select the folder Steam printed.";
 
     private const string AppId = "526870";
     private const string ManifestId = "1619268426364904509";
@@ -22,7 +24,7 @@ internal static class SteamDepot
     private const int ConsoleLogTailBytes = 2 * 1024 * 1024;
     private const string DepotRelativePath = @"steamapps\content\app_526870\depot_526871";
     private static readonly Regex CompletedDownload = new Regex(
-        "Depot download complete\\s*:\\s*\"(?<path>[^\"]+)\"\\s*\\(manifest (?<manifest>[0-9]+)\\)",
+        "Depot download complete\\s*:\\s*\"(?<path>[^\"\\r\\n]+)\"\\s*\\(manifest\\s+(?<manifest>[0-9]+)\\)",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     public static void OpenSteamConsole()
@@ -74,18 +76,15 @@ internal static class SteamDepot
         if (roots.Length == 0)
             throw new InvalidOperationException("Steam was not found. Install Steam and sign into the account that owns Satisfactory.");
 
-        var lastChecked = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        string source = FindCompletedDownload(roots, lastChecked);
+        var search = new DepotSearch(roots, IsPinnedBuild);
+        string source = search.Find(cancellation);
         if (source == null)
         {
             RequireDownloadSpace(roots[0], fullDestination);
+            cancellation.ThrowIfCancellationRequested();
             report(ConsoleInstructions);
             OpenSteamConsole();
-            while (source == null)
-            {
-                if (cancellation.WaitHandle.WaitOne(1750)) cancellation.ThrowIfCancellationRequested();
-                source = FindCompletedDownload(roots, lastChecked);
-            }
+            source = search.WaitForDownload(report, cancellation);
         }
 
         CopyCompletedDepot(source, fullDestination, marker, report, cancellation);
@@ -113,7 +112,7 @@ internal static class SteamDepot
         if (DescendsFrom(source, destination) || DescendsFrom(destination, source))
             throw new InvalidOperationException("Choose a separate install folder outside the Steam depot or existing game copy.");
         if (!IsPinnedBuild(source))
-            throw new InvalidDataException("The selected folder is not a complete Satisfactory CL 517554 copy.");
+            throw new InvalidDataException("Setup could not verify Satisfactory CL 517554. Wait for Steam to finish, then choose the folder it printed containing FactoryGameSteam.exe.");
 
         cancellation.ThrowIfCancellationRequested();
         RequireSpace(destination);
@@ -162,44 +161,90 @@ internal static class SteamDepot
         report("Satisfactory CL 517554 verified.");
     }
 
-    private static string FindCompletedDownload(string[] roots, Dictionary<string, string> lastChecked)
+    // Cache log parsing only. Files may still be locked when Steam writes its completion line.
+    internal sealed class DepotSearch
     {
-        foreach (string root in roots)
+        private sealed class Snapshot
         {
-            foreach (string logName in new[] { "console_log.txt", "console_log.previous.txt" })
+            public long Length;
+            public DateTime Modified;
+            public string Path;
+            public bool MatchesManifest;
+        }
+
+        private readonly string[] roots;
+        private readonly Func<string, bool> verify;
+        private readonly Dictionary<string, Snapshot> logs =
+            new Dictionary<string, Snapshot>(StringComparer.OrdinalIgnoreCase);
+
+        internal DepotSearch(string[] roots, Func<string, bool> verify)
+        {
+            this.roots = roots;
+            this.verify = verify;
+        }
+
+        internal string WaitForDownload(Action<string> report, CancellationToken cancellation)
+        {
+            var elapsed = Stopwatch.StartNew();
+            while (true)
             {
-                string logPath = Path.Combine(root, "logs", logName);
+                if (cancellation.WaitHandle.WaitOne(1750)) cancellation.ThrowIfCancellationRequested();
+                string source = Find(cancellation);
+                if (source != null) return source;
+                if (elapsed.IsRunning && elapsed.Elapsed.TotalSeconds >= 30)
+                {
+                    report(WaitingInstructions);
+                    elapsed.Stop();
+                }
+            }
+        }
+
+        internal string Find(CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            foreach (string root in roots)
+            {
                 try
                 {
-                    var info = new FileInfo(logPath);
-                    if (!info.Exists) continue;
-                    string stamp = info.LastWriteTimeUtc.Ticks.ToString() + "/" + info.Length.ToString();
-                    string previousStamp;
-                    if (lastChecked.TryGetValue(logPath, out previousStamp) && previousStamp == stamp)
-                        continue;
-
-                    string tail;
-                    using (var stream = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                    {
-                        stream.Position = Math.Max(0, stream.Length - ConsoleLogTailBytes);
-                        using (var reader = new StreamReader(stream, Encoding.UTF8, true))
-                            tail = reader.ReadToEnd();
-                    }
-                    foreach (Match result in CompletedDownload.Matches(tail).Cast<Match>().Reverse())
-                    {
-                        string path = result.Groups["path"].Value;
-                        if (!IsLocalSteamDepot(path)) continue;
-                        if (result.Groups["manifest"].Value == ManifestId && IsPinnedBuild(path))
-                            return FullPath(path);
-                        break;
-                    }
-                    lastChecked[logPath] = stamp;
+                    // A newer completion for a different manifest supersedes the rotated log.
+                    Snapshot latest = ReadLatest(Path.Combine(root, "logs", "console_log.txt"))
+                        ?? ReadLatest(Path.Combine(root, "logs", "console_log.previous.txt"));
+                    if (latest != null && latest.MatchesManifest && verify(latest.Path))
+                        return latest.Path;
                 }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
             }
+            return null;
         }
-        return null;
+
+        private Snapshot ReadLatest(string logPath)
+        {
+            var info = new FileInfo(logPath);
+            if (!info.Exists) return null;
+            Snapshot last;
+            if (logs.TryGetValue(logPath, out last) && last.Modified == info.LastWriteTimeUtc && last.Length == info.Length)
+                return last.Path == null ? null : last;
+
+            var current = new Snapshot { Modified = info.LastWriteTimeUtc, Length = info.Length };
+            string tail;
+            using (var stream = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                stream.Position = Math.Max(0, stream.Length - ConsoleLogTailBytes);
+                using (var reader = new StreamReader(stream, Encoding.UTF8, true))
+                    tail = reader.ReadToEnd();
+            }
+            foreach (Match result in CompletedDownload.Matches(tail).Cast<Match>().Reverse())
+            {
+                string path = result.Groups["path"].Value;
+                if (!IsLocalSteamDepot(path)) continue;
+                current.Path = FullPath(path);
+                current.MatchesManifest = result.Groups["manifest"].Value == ManifestId;
+                break;
+            }
+            logs[logPath] = current;
+            return current.Path == null ? null : current;
+        }
     }
 
     private static bool IsLocalSteamDepot(string path)

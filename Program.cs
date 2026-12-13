@@ -9,11 +9,12 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("SFPlus Setup")]
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 [assembly: AssemblyDescription("Installs a separate Satisfactory Plus profile for Windows Steam")]
 [assembly: AssemblyCompany("LumiCon")]
 [assembly: AssemblyProduct("SFPlus Setup")]
-[assembly: AssemblyVersion("1.0.2.0")]
-[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyVersion("1.0.3.0")]
+[assembly: AssemblyFileVersion("1.0.3.0")]
 
 internal static class Program
 {
@@ -47,7 +48,7 @@ internal sealed class SetupForm : Form
 
     public SetupForm()
     {
-        Text = "SFPlus Setup";
+        Text = "SFPlus Setup 1.0.3";
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -61,7 +62,7 @@ internal sealed class SetupForm : Form
         title.Font = new Font("Segoe UI", 24f, FontStyle.Bold);
         NewLabel("Windows Steam  |  Satisfactory 1.2.5.0  |  CL 517554", 30, 69, 580, 26);
 
-        Label folderLabel = NewLabel("Install folder", 30, 111, 580, 23);
+        Label folderLabel = NewLabel("Install folder (choose your existing SF+ folder to repair it)", 30, 111, 580, 23);
         folderLabel.Font = new Font("Segoe UI Semibold", 10f);
         folder = new TextBox
         {
@@ -147,7 +148,7 @@ internal sealed class SetupForm : Form
         progress = new ProgressBar { Bounds = new Rectangle(30, 431, 582, 7), Style = ProgressBarStyle.Continuous };
         Controls.Add(progress);
         status = NewLabel(hasBundle
-            ? "Setup will install the pinned mods and create a desktop shortcut."
+            ? "Setup checks all 17 required mods. Running it again repairs missing or damaged files and keeps backups in .setup."
             : "To enable stream integrations, extract the full download ZIP and run Setup from that folder.", 30, 451, 582, 56);
         status.AccessibleName = "Installation status";
 
@@ -298,7 +299,17 @@ internal sealed class SetupForm : Form
     private void ShowError(Exception error)
     {
         status.Text = "Setup could not finish. See the error for details.";
-        MessageBox.Show(this, error.GetBaseException().Message, "SFPlus Setup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        MessageBox.Show(this, ErrorDetails(error) + "\r\n\r\nPress Ctrl+C to copy this message.",
+            "SFPlus Setup 1.0.3", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    internal static string ErrorDetails(Exception error)
+    {
+        var messages = new System.Collections.Generic.List<string>();
+        for (Exception cause = error; cause != null; cause = cause.InnerException)
+            if (!String.IsNullOrWhiteSpace(cause.Message) && !messages.Contains(cause.Message))
+                messages.Add(cause.Message);
+        return String.Join("\r\n\r\n", messages);
     }
 
     private void OnClosing(object sender, FormClosingEventArgs args)

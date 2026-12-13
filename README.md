@@ -1,10 +1,10 @@
-# Satisfactory Plus Setup
+# Satisfactory Plus Setup 1.0.3
 
 Windows installer for Satisfactory Plus on Steam build **517554**. Choose **Satisfactory Plus only** or **Satisfactory Plus with stream integrations**. The second option adds Factory Live 2.0.0. [Download the installer](https://lumi-con.com/sfplus-setup/).
 
 ## Use the installer
 
-The EXE downloads and installs the required Windows mods for you.
+Download the [Windows setup ZIP](https://lumi-con.com/sfplus-setup/SFPlus-Setup-Windows.zip?v=1.0.3). GitHub's **Code → Download ZIP** contains the source code. The Windows setup includes the EXE, Factory Live and the Lumia plugin.
 
 1. Sign in to the Steam account that owns Satisfactory. Extract the download and open `SFPlus-Setup.exe`.
 2. Choose an install folder and one of the two options. Click **Copy** beside the Steam command, then **Install SF+**.
@@ -12,6 +12,15 @@ The EXE downloads and installs the required Windows mods for you.
 4. For redeems, load a save as host. Install the bundled **Satisfactory Integration** plugin under **Settings → Plugins → Installed → Install Manually** in Lumia Stream. Keep **Use file target**, pick the bundled rewards you want, then sync the Channel Point rewards under **Commands → Twitch Points**.
 
 To change options later, close the game and run Setup again in the same install folder. **Satisfactory Plus only** backs up Factory Live under `.setup` and disables it for that copy.
+
+### Fix a failed installation
+
+- **Missing mods or a wrong version?** Close SF+ and run Setup again. Select the folder containing `Game` and `UserData` and choose the same edition. Setup checks the files in all 17 required mods and restores missing or changed files. It saves replaced files under `.setup\fix-…\previous`. Extra files stay in place. Keep a copy of any custom edits to packaged files.
+- **A mod won't download?** Download its Windows ZIP from the table below. Place the unopened ZIP in `ModDownloads` beside `SFPlus-Setup.exe`, then retry. You can supply all 17 this way. Setup verifies the exact files even if your browser renamed them. Press **Ctrl+C** on the error dialog to copy the full message.
+- **Steam finished but Setup is waiting?** Click **Cancel** in Setup. Choose **Use a game copy you already downloaded**, select the folder that Steam printed, and click **Install SF+** again. Keep the install folder separate from the Steam download.
+- **Folder path too long?** Choose a short path such as `D:\SFPlus`.
+
+Repair works on installations made by SFPlus Setup. It leaves other game installations alone and skips saves with the same filename. It won't replace a different Steam build with 517554.
 
 ## Set up manually
 
@@ -57,3 +66,9 @@ To change options later, close the game and run Setup again in the same install 
 On Windows, run `powershell -File .\build.ps1` to compile `bin\SFPlus-Setup.exe`. For the stream integration option, place the Factory Live ZIP from step 4 beside the EXE.
 
 The [MIT license](LICENSE) covers the installer source. Steam supplies the game, and ficsit.app supplies the SF+ mods listed in the table.
+
+## Developer checks
+
+Run `tests\run.ps1` on Windows for the isolated checks. Pass `-Cache <folder> -FactoryLiveArchive <zip>` to test the real pack with the 17 original Windows ZIPs named `Name_Version_Windows.zip` and the matching Factory Live ZIP. Allow 6 GB of scratch space. The suite uses temporary copies and does not start the game.
+
+`ModFiles.tsv` is the embedded list of file sizes and SHA-256 checksums for repair. Run `py -3 tools/build-inventory.py <cache-folder> --check` to verify it against the original ZIPs. After deliberately updating the pins in `ModPack.cs`, rerun without `--check` to regenerate it.

@@ -2,12 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
-using System.Net;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Web.Script.Serialization;
 
-internal static class ModPack
+internal static partial class ModPack
 {
     private const long MaxDownloadBytes = 1024L * 1024 * 1024;
     private const long MaxExpandedBytes = 2L * 1024 * 1024 * 1024;
@@ -20,6 +19,11 @@ internal static class ModPack
         public readonly string VersionId;
         public readonly string Sha256;
         public readonly bool GameFeature;
+        public long ArchiveBytes;
+        public readonly List<ModFile> Files = new List<ModFile>();
+
+        public string ArchiveName { get { return Name + "_" + Version + "_Windows.zip"; } }
+        public string Folder { get { return GameFeature ? Path.Combine("GameFeatures", Name) : Name; } }
 
         public Pin(string name, string version, string versionId, string sha256, bool gameFeature)
         {
@@ -52,6 +56,19 @@ internal static class ModPack
         new Pin("RefinedRDLib", "2026.3.44", "8QRpQTdk6Rymxh", "24cb6ffe2e6fb2670826cca0526e5e1f535a28e2f7f44c94cabfbe5d8ebc5f92", false)
     };
 
+    public static void CheckInstallPath(string root)
+    {
+        // Check the longest path in the staged game before starting a multi-gigabyte download.
+        string mods = Path.Combine(root, @".setup\Game.partial\FactoryGame\Mods");
+        foreach (Pin pin in Pins)
+        foreach (ModFile file in pin.Files)
+        {
+            string path = Path.Combine(mods, pin.Folder, file.RelativePath);
+            if (path.Length >= 260 || Path.GetDirectoryName(path).Length >= 248)
+                throw new PathTooLongException(@"Choose a shorter setup folder such as D:\SFPlus. Some mod paths would be too long for Windows.");
+        }
+    }
+
     public static void Install(
         string modsDirectory, string workDirectory, string factoryLiveArchive,
         Action<string> report, CancellationToken cancellation)
@@ -61,24 +78,34 @@ internal static class ModPack
             throw new IOException("The mod staging directory is not empty.");
         if (factoryLiveArchive != null) VerifyFactoryLive(factoryLiveArchive, cancellation);
 
-        string cache = Path.Combine(workDirectory, "mod-cache");
-        Directory.CreateDirectory(cache);
-        string smmCache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                                       "ficsit", "downloadCache");
+        var archives = new ArchiveSource(workDirectory, report);
         int total = Pins.Length + (factoryLiveArchive != null ? 1 : 0);
         for (int index = 0; index < Pins.Length; index++)
         {
             cancellation.ThrowIfCancellationRequested();
             Pin pin = Pins[index];
             report(String.Format("Installing mods ({0}/{1}): {2} {3}", index + 1, total, pin.Name, pin.Version));
-            string archive = GetArchive(pin, cache, smmCache, cancellation);
-            string parent = pin.GameFeature ? Path.Combine(modsDirectory, "GameFeatures") : modsDirectory;
-            Extract(archive, Path.Combine(parent, pin.Name), pin.Name, pin.Version, null, cancellation);
+            InstallOne(pin, archives, Path.Combine(modsDirectory, pin.Folder), cancellation);
         }
         if (factoryLiveArchive != null)
         {
             report(String.Format("Installing mods ({0}/{0}): Factory Live {1}", total, BuildAssets.FactoryLiveVersion));
             ExtractFactoryLive(factoryLiveArchive, Path.Combine(modsDirectory, "FactoryLive"), cancellation);
+        }
+    }
+
+    private static void InstallOne(Pin pin, ArchiveSource archives, string destination, CancellationToken cancellation)
+    {
+        try
+        {
+            string archive = archives.Get(pin, cancellation);
+            Extract(archive, destination, pin.Name, pin.Version, null, cancellation);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            throw new IOException("Could not install " + pin.Name + " " + pin.Version + " for Steam build 517554.", ex);
         }
     }
 
@@ -93,62 +120,6 @@ internal static class ModPack
         Extract(archive, destination, "FactoryLive", BuildAssets.FactoryLiveVersion, "FactoryLive/", cancellation);
     }
 
-    private static string GetArchive(Pin pin, string cache, string smmCache, CancellationToken cancellation)
-    {
-        string name = pin.Name + "_" + pin.Version + "_Windows.zip";
-        string target = Path.Combine(cache, name);
-        if (HasHash(target, pin.Sha256, cancellation)) return target;
-        string smmArchive = Path.Combine(smmCache, name);
-        if (HasHash(smmArchive, pin.Sha256, cancellation)) return smmArchive;
-
-        string partial = target + ".partial";
-        string url = "https://api.ficsit.app/v1/version/" + pin.VersionId + "/Windows/download";
-        for (int attempt = 1; ; attempt++)
-        {
-            try
-            {
-                Download(url, partial, cancellation);
-                if (!HasHash(partial, pin.Sha256, cancellation))
-                    throw new InvalidDataException("The download did not match the pinned checksum.");
-                if (File.Exists(target)) File.Delete(target);
-                File.Move(partial, target);
-                return target;
-            }
-            catch (WebException ex)
-            {
-                cancellation.ThrowIfCancellationRequested();
-                if (attempt >= 3) throw new IOException("Could not download " + pin.Name + " " + pin.Version + " from ficsit.app.", ex);
-                if (cancellation.WaitHandle.WaitOne(attempt * 1000))
-                    cancellation.ThrowIfCancellationRequested();
-            }
-            catch (InvalidDataException ex)
-            {
-                throw new InvalidDataException("Could not verify " + pin.Name + " " + pin.Version + ".", ex);
-            }
-            finally
-            {
-                if (File.Exists(partial)) File.Delete(partial);
-            }
-        }
-    }
-
-    private static void Download(string url, string file, CancellationToken cancellation)
-    {
-        HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
-        request.UserAgent = "LumiCon-SFPlus-Setup/1.0";
-        request.Timeout = 30000;
-        request.ReadWriteTimeout = 45000;
-        request.MaximumAutomaticRedirections = 5;
-        using (cancellation.Register(request.Abort))
-        using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
-        {
-            if (response.ResponseUri.Scheme != Uri.UriSchemeHttps || response.ContentLength > MaxDownloadBytes)
-                throw new InvalidDataException("The download URL or size is unexpected.");
-            using (Stream input = response.GetResponseStream())
-            using (Stream output = File.Create(file))
-                CopyBounded(input, output, MaxDownloadBytes, cancellation);
-        }
-    }
 
     private static bool HasHash(string file, string expected, CancellationToken cancellation)
     {
